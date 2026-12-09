@@ -29,6 +29,7 @@ The following commands could be used:
 - `/set channel`: sets the counting channel the bot will be active in.
 - `/set reactions`: allows you to change the way the bot reacts when you count.
 - `/set banning`: allows you to change banning settings, for instance, the ban duration.
+- `/set global`: allows you to opt in or back out of showing the server name on `/stats global`.
 - `/count current`: shows you the current recorded count in case you're unsure.
 - `/count highest`: shows the server's high score and the average score.
 - `/stats user`: gives counting statistics of a user and tells you if you're a chad.
@@ -40,6 +41,9 @@ The following commands could be used:
 ## Technical information
 ### Dependencies
 To run the Python program, the dependencies listed in `requirements.txt` need to be installed via `pip`.
+
+### Tests
+Run the offline regression suite with `python -m pytest`. Discord network calls are stubbed. These tests do not exercise a live Discord connection or every command interaction.
 
 ### Discord Developer Portal bot settings
 When creating your own fork of ChadCounting, ensure your bot has at least the `Send Message`, `Read Message History` and `Add Reactions` OAuth2 permissions. `Use External Emojis` is an optional permission, but recommended. The scope should be `bot`.
@@ -54,7 +58,7 @@ The second option, `dev_disable_apis`, can be enabled to disable connections to 
 [Link to add ChadCounting Dev to a guild](https://discord.com/api/oauth2/authorize?client_id=1069230219094921318&permissions=329792&scope=bot)
 
 ### Updating the database
-Counting and guild data is saved to a JSON database, eliminating the need for external database software. After changing values in the database, the current guilds need to be updated to corrospond to the new database values. Ensure to enable `update_guild_data` in the 'Initialisation' region of the bot.py file. The script will automatically create a backup of guild_data before updating. After updating and seeing `ChadCounting is ready` in the terminal, you can disable updating again.
+Counting and guild data is saved to a JSON database, eliminating the need for external database software. After changing values in the database, the current guilds need to be updated to correspond to the new database values. Ensure to enable `update_guild_data` in the 'Initialisation' region of the bot.py file. The script will automatically create a backup of guild_data before updating. After updating and seeing `ChadCounting is ready` in the terminal, you can disable updating again.
 
 ### Environment tables
 For added security and to comply by Discord's ToS, create a .env file in the root directory of the ChadCounting bot folder (where bot.py is located). This file serves as the designated location to securely store bot tokens. To add your Discord bot tokens, follow the example below:

@@ -1,4 +1,4 @@
-# Copyright 2024 Julian Calvin Rill
+# Copyright 2026 Julian Calvin Rill
 
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -39,16 +39,16 @@ from discord.ui import View, Button
 
 #region Initialisation
 # For developing only
-dev_disable_apis = False # Disable connecting to APIs such as bot websites
-dev_active_single_guild = False # Make the bot only active in a certain guild
+dev_disable_apis = True # Disable connecting to APIs such as bot websites
+dev_active_single_guild = True # Make the bot only active in a certain guild
 dev_mode_guild_id = 574350984495628436 # If the above is true, bot must be in this guild already
 update_guild_data = False # Forces updating of newly added guild_data values after a ChadCounting update
 
 # Initialize variables and load environment tables
 load_dotenv()
-BOT_TOKEN = os.getenv("PROD_TOKEN") # ChadCounting token (either PROD_TOKEN or DEV_TOKEN)
+BOT_TOKEN = os.getenv("DEV_TOKEN") # ChadCounting token (either PROD_TOKEN or DEV_TOKEN)
 guild_data: dict[int, dict[str, Any]] = {} # Global variable for database
-bot_version = "1.0.6-indev" # Current version of the bot
+bot_version = "1.1.0-indev" # Current version of the bot
 chadcounting_color = 0xCA93FF # Color of the embeds
 image_gigachad = "https://github.com/RillJ/ChadCounting/blob/main/gigachad.jpeg?raw=true"
 
@@ -454,7 +454,7 @@ def update_values(update_dict, values, guild_id, user_id=None):
         write_guild_data(guild_data)
 
 def add_guild_to_guild_data(guild_id, update=False):
-    """Adds new guild to guild_data dictionary, or adds/changes/deletes values corrosponding to new values."""
+    """Adds new guild to guild_data dictionary, or adds/changes/deletes values corresponding to new values."""
     global guild_data
     values = {"current_count": 0,
               "highest_count": 0,
@@ -463,6 +463,7 @@ def add_guild_to_guild_data(guild_id, update=False):
               "counting_channel": None,
               "users": {},
               "previous_counts": [],
+              "show_on_global_ranking": False,
               "s_correct_reaction": ["🙂"],
               "s_incorrect_reaction": ["💀"],
               "s_pass_doublecount": False,
@@ -839,6 +840,27 @@ class SetCog(commands.GroupCog, name="set", description="Admins only: sets and c
         except Exception as e:
             await command_exception(interaction, e)
 
+    @app_commands.command(name="global", description="Admins only: choose whether this server's name appears on the global ranking.")
+    @app_commands.describe(enabled="Allow this server's name to appear on /stats global. Defaults to off.")
+    async def set_global_ranking(self, interaction: discord.Interaction, enabled: bool) -> None:
+        try:
+            if not await check_bot_ready(interaction):
+                return
+            permissions = getattr(interaction.user, "guild_permissions", None)
+            if interaction.guild is None or permissions is None or not permissions.administrator:
+                embed = chadcounting_embed("Global ranking setting not changed")
+                embed.add_field(name="", value="Sorry, you don't have the rights to change this setting.")
+            else:
+                guild_id = interaction.guild.id
+                guild_data[guild_id]["show_on_global_ranking"] = enabled
+                write_guild_data(guild_data)
+                status = "included by name" if enabled else "shown anonymously"
+                embed = chadcounting_embed("Global ranking setting updated")
+                embed.add_field(name="", value=f"This server will now be {status} on `/stats global`.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception as e:
+            await command_exception(interaction, e)
+
     @app_commands.command(name="banning", description="Admins only: configure the banning settings. No parameters gives current settings.")
     @app_commands.describe(banning = "Enable or disable banning altogether. Default: True",
                         minimum_ban = "The minimum (or lowest) ban duration in minutes. Default: 1",
@@ -1161,7 +1183,12 @@ async def banrate(interaction: discord.Interaction):
     except Exception as e:
         await command_exception(interaction, e)
 
-def get_guild_display_name(guild_id: int) -> str:
+def get_guild_display_name(guild_id: int, viewer_guild_id: int | None = None) -> str:
+    opted_in = guild_data.get(guild_id, {}).get("show_on_global_ranking", False)
+    if guild_id == viewer_guild_id:
+        return "This server" if opted_in else "This server (anonymous to other servers)"
+    if not opted_in:
+        return "Private server"
     guild = bot.get_guild(guild_id)
     return guild.name if guild is not None else "Unknown server"
 
@@ -1276,7 +1303,7 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
             # Sort by high score, then percent correct, then total counts
             sorted_server_stats = sorted(server_stats, key=lambda x: (x[1], x[3], x[2]), reverse=True)[:10]
             full_text = "\n".join(
-                f"**{i+1}. {escape_markdown(get_guild_display_name(guild_id))}**" +
+                f"**{i+1}. {escape_markdown(get_guild_display_name(guild_id, interaction.guild.id))}**" +
                 f"Highest count: {highest_count}, total: {total_counts} ({percent_correct}% correct), current: {current_count}"
                 for i, (guild_id, highest_count, total_counts, percent_correct, current_count) in enumerate(sorted_server_stats)
             )
