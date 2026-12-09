@@ -45,7 +45,7 @@ update_guild_data = False # Forces updating of newly added guild_data values aft
 load_dotenv()
 BOT_TOKEN = os.getenv("PROD_TOKEN") # ChadCounting token (either PROD_TOKEN or DEV_TOKEN)
 guild_data = {} # Global variable for database
-bot_version = "1.0.5" # Current version of the bot
+bot_version = "1.0.6-indev" # Current version of the bot
 chadcounting_color = 0xCA93FF # Color of the embeds
 image_gigachad = "https://github.com/RillJ/ChadCounting/blob/main/gigachad.jpeg?raw=true"
 
@@ -1275,7 +1275,7 @@ def push_guilds_count_to_all_bot_websites():
     discordbotsgg_headers = generic_api_authorization_header(DISCORDBOTSGG_TOKEN)
     push_guilds_count_to_bot_website(f"{api_discordbotslist}/stats", "guilds", discordbotlist_headers)
     push_guilds_count_to_bot_website(f"{api_topgg}/stats", "server_count", topgg_headers)
-    push_guilds_count_to_bot_website(api_discords, "server_count", discords_headers)
+    push_guilds_count_to_bot_website(f"{api_discords}/setservers", "server_count", discords_headers)
     push_guilds_count_to_bot_website(f"{api_discordbotsgg}/stats", "guildCount", discordbotsgg_headers)
 
 def push_guilds_count_to_bot_website(url, payload_string, headers):
