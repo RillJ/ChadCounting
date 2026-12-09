@@ -40,14 +40,16 @@ from discord.ui import View, Button
 #region Initialisation
 # For developing only
 dev_disable_apis = True # Disable connecting to APIs such as bot websites
-dev_active_single_guild = True # Make the bot only active in a certain guild
-dev_mode_guild_id = 574350984495628436 # If the above is true, bot must be in this guild already
+dev_active_single_guild = False # Make the bot only active in a certain guild
+dev_mode_guild_id = 1071077097658925156 # If the above is true, bot must be in this guild already
 update_guild_data = False # Forces updating of newly added guild_data values after a ChadCounting update
 
 # Initialize variables and load environment tables
 load_dotenv()
 BOT_TOKEN = os.getenv("DEV_TOKEN") # ChadCounting token (either PROD_TOKEN or DEV_TOKEN)
 guild_data: dict[int, dict[str, Any]] = {} # Global variable for database
+last_announcement_time: float | None = None # Monotonic time of the last confirmed broadcast
+announcement_cooldown_seconds = 30
 bot_version = "1.1.0-indev" # Current version of the bot
 chadcounting_color = 0xCA93FF # Color of the embeds
 image_gigachad = "https://github.com/RillJ/ChadCounting/blob/main/gigachad.jpeg?raw=true"
@@ -75,7 +77,8 @@ async def on_ready():
     # Setup and sync commands
     await setup_grouped_commands(bot)
     try:
-        await bot.tree.sync() # Sync commands to Discord
+        synced_commands = await bot.tree.sync() # Sync commands globally to Discord
+        print(f"[{datetime.now()}] Synced {len(synced_commands)} global application commands.")
         await asyncio.to_thread(push_commands_to_discordbotlist) # Sync commands to Discordbotlist
         await asyncio.to_thread(push_guilds_count_to_all_bot_websites) # Sync guilds count to bot lists
     except Exception as e:
@@ -788,6 +791,41 @@ class ViewHelpButtons(View):
         for button in buttons:
             self.add_item(Button(label=button["label"], url=button["url"], emoji=button["emoji"]))
 
+class AnnounceConfirmView(View):
+    """Owner-only confirmation for a cross-guild announcement."""
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=120)
+        self.owner_id = owner_id
+        self.confirmed = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the bot owner can confirm this announcement.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Send announcement", style=discord.ButtonStyle.green, emoji="📣")
+    async def confirm_button(self, interaction: discord.Interaction, button: Button):
+        global last_announcement_time
+        now = asyncio.get_running_loop().time()
+        if last_announcement_time is not None:
+            remaining = announcement_cooldown_seconds - (now - last_announcement_time)
+            if remaining > 0:
+                embed = chadcounting_embed("Announcement cooldown")
+                embed.add_field(name="", value=f"Please wait **{math.ceil(remaining)} seconds** before sending another announcement.")
+                await interaction.response.edit_message(embed=embed, view=None)
+                self.stop()
+                return
+        last_announcement_time = now
+        self.confirmed = True
+        await interaction.response.edit_message(view=None)
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.red, emoji="💀")
+    async def cancel_button(self, interaction: discord.Interaction, button: Button):
+        await interaction.response.edit_message(view=None)
+        self.stop()
+
 #endregion
 
 #region Discord commands
@@ -810,6 +848,53 @@ async def help(interaction: discord.Interaction):
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
     except Exception as e:
         await command_exception(interaction, e)
+
+@bot.tree.command(name="announce", description="Bot owner only: send an announcement to all servers.")
+@app_commands.describe(message="The announcement text to send to each server's counting channel.")
+async def announce(interaction: discord.Interaction, message: app_commands.Range[str, 1, 3000]):
+    """Preview and, after owner confirmation, broadcast to configured counting channels."""
+    if interaction.user.id != 134376288348667904:
+        await interaction.response.send_message("You are not allowed to use this command.", ephemeral=True)
+        return
+    embed = chadcounting_embed("📣 Announcement from ChadCounting", message)
+    target_guilds = [
+        guild for guild in bot.guilds
+        if not dev_active_single_guild or guild.id == dev_mode_guild_id
+    ]
+    destinations = sum(
+        1 for guild in target_guilds
+        if guild.id in guild_data and guild_data[guild.id].get("counting_channel") is not None
+    )
+    preview = chadcounting_embed("Announcement preview", message)
+    preview.add_field(name="Destinations", value=f"This will be sent to the counting channel in up to **{destinations}** servers.", inline=False)
+    view = AnnounceConfirmView(interaction.user.id)
+    await interaction.response.send_message(embed=preview, view=view, ephemeral=True)
+    await view.wait()
+    if not view.confirmed:
+        return
+
+    sent = 0
+    failed = 0
+    for guild in target_guilds:
+        if guild.id not in guild_data:
+            failed += 1
+            continue
+        channel_id = guild_data[guild.id].get("counting_channel")
+        channel = guild.get_channel(channel_id) if channel_id is not None else None
+        if channel is None:
+            channel = bot.get_channel(channel_id) if channel_id is not None else None
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            failed += 1
+            continue
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            sent += 1
+        except Exception as error:
+            print(f"[{datetime.now()}] {announce.__name__}: Failed to send announcement to guild {guild.id}: {error}")
+            failed += 1
+    result = chadcounting_embed("Announcement complete")
+    result.add_field(name="Delivery", value=f"Sent to **{sent}** servers.\nCould not send to **{failed}** servers.", inline=False)
+    await interaction.followup.send(embed=result, ephemeral=True)
 
 class SetCog(commands.GroupCog, name="set", description="Admins only: sets and configures various settings for ChadCounting."):
     def __init__(self, bot: commands.Bot) -> None:
