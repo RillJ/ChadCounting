@@ -28,13 +28,15 @@ import requests
 import traceback
 import statistics
 import logging
+import calendar
+import glob
 from typing import Any, cast
 import matplotlib.pyplot as plt
 import matplotlib.image as mpimg
-from datetime import datetime
+from datetime import datetime, time, timezone
 from dotenv import load_dotenv
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord.ui import View, Button
 #endregion
 
@@ -46,18 +48,20 @@ logger = logging.getLogger("chadcounting")
 
 #region Initialisation
 # For developing only
-dev_disable_apis = True # Disable connecting to APIs such as bot websites
+dev_disable_apis = False # Disable connecting to APIs such as bot websites
 dev_active_single_guild = False # Make the bot only active in a certain guild
 dev_mode_guild_id = 1071077097658925156 # If the above is true, bot must be in this guild already
 update_guild_data = False # Forces updating of newly added guild_data values after a ChadCounting update
 
 # Initialize variables and load environment tables
 load_dotenv()
-BOT_TOKEN = os.getenv("DEV_TOKEN") # ChadCounting token (either PROD_TOKEN or DEV_TOKEN)
+BOT_TOKEN = os.getenv("PROD_TOKEN") # ChadCounting token (either PROD_TOKEN or DEV_TOKEN)
 guild_data: dict[int, dict[str, Any]] = {} # Global variable for database
 last_announcement_time: float | None = None # Monotonic time of the last confirmed broadcast
 announcement_cooldown_seconds = 30
-bot_version = "1.1.0-indev" # Current version of the bot
+bot_version = "1.1.0" # Current version of the bot
+user_data_retention_months = 24
+public_stats_consent_version = "public-stats-v1"
 chadcounting_color = 0xCA93FF # Color of the embeds
 image_gigachad = "https://github.com/RillJ/ChadCounting/blob/main/gigachad.jpeg?raw=true"
 
@@ -81,6 +85,16 @@ bot = commands.Bot(command_prefix='/', intents=intents)
 @bot.event
 async def on_ready():
     """Discord event that gets triggered once the connection has been established for the first time."""
+    # Validate/migrate persistent data before publishing commands or starting work.
+    try:
+        init_guild_data()
+    except DatabaseSchemaMigrationRequired as error:
+        logger.error("Startup stopped: %s", error)
+        await bot.close()
+        return
+    purge_inactive_user_data()
+    if not inactive_user_cleanup.is_running():
+        inactive_user_cleanup.start()
     # Setup and sync commands
     await setup_grouped_commands(bot)
     try:
@@ -90,8 +104,6 @@ async def on_ready():
         await asyncio.to_thread(push_guilds_count_to_all_bot_websites) # Sync guilds count to bot lists
     except Exception:
         logger.exception("Startup command sync or bot-list update failed.")
-    # Initialise database
-    init_guild_data()
     # Check for missed counts on first start-up
     for guild in bot.guilds:
         if not dev_active_single_guild or (dev_active_single_guild and guild.id == dev_mode_guild_id):
@@ -251,6 +263,9 @@ async def check_count_message(message):
         previous_user = guild_data[guild_id]["previous_user"]
         highest_count = guild_data[guild_id]["highest_count"]
         add_user_in_guild_data_json(current_user, guild_id) # Try to add new users to the guild
+        activity_time = datetime.now(timezone.utc)
+        guild_data[guild_id]["users"][current_user]["last_activity"] = activity_time
+        guild_data[guild_id]["users"][current_user]["retention_baseline"] = activity_time
         # Ban logic
         banning = guild_data[guild_id]["s_banning"]
         current_user_minutes_ban = check_user_banned(current_user, guild_id)
@@ -285,6 +300,8 @@ async def check_count_message(message):
             else:
                 pass_doublecount = guild_data[guild_id]["s_pass_doublecount"]
                 await handle_incorrect_count(message, current_count, highest_count, pass_doublecount) # Repeated count
+                if pass_doublecount:
+                    write_guild_data(guild_data)
                 return False
 
 async def handle_incorrect_count(message, current_count, highest_count, pass_doublecount=None):
@@ -360,13 +377,14 @@ class DateTimeEncoder(json.JSONEncoder):
 def init_guild_data():
     """Initializes the guild_data.json file, or loads it into the bot."""
     global guild_data
+    migration_snapshot = None
     try:
         with open("guild_data.json", "r") as f:
             file_content = f.read()
             if file_content:
                 guild_data = json.loads(file_content)
                 guild_data = cast(dict[int, dict[str, Any]], convert_keys_to_int(guild_data))
-                # Converts isoformats in guild_data.json to datetime objects
+                # Converts stored ISO-formatted date fields.
                 for v in guild_data.values():
                     if "previous_message" in v and v["previous_message"] != None:
                         v["previous_message"] = datetime.fromisoformat(v["previous_message"])
@@ -374,6 +392,14 @@ def init_guild_data():
                         for value in v["users"].values():
                             if value["time_banned"] != None:
                                 value["time_banned"] = datetime.fromisoformat(value["time_banned"])
+                            for timestamp_key in ("last_activity", "retention_baseline", "stats_visibility_changed_at", "stats_consent_at", "stats_withdrawn_at"):
+                                timestamp = value.get(timestamp_key)
+                                if timestamp is not None:
+                                    parsed = datetime.fromisoformat(timestamp) if isinstance(timestamp, str) else timestamp
+                                    value[timestamp_key] = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+                if update_guild_data:
+                    # Preserve one pre-migration snapshot, rather than one per user record.
+                    migration_snapshot = copy.deepcopy(guild_data)
         logger.info("guild_data.json loaded successfully.")
     except FileNotFoundError:
         write_guild_data(guild_data)
@@ -381,21 +407,119 @@ def init_guild_data():
     except json.decoder.JSONDecodeError:
         raise Exception("There was an error decoding guild_data.json.")
     finally:
+        migration_changed = False
         for guild in bot.guilds:
             if not dev_active_single_guild or (dev_active_single_guild and guild.id == dev_mode_guild_id):
-                add_or_update_new_guild_data(guild.id)
+                migration_changed = add_or_update_new_guild_data(guild.id, persist=not update_guild_data) or migration_changed
         if update_guild_data: # If updating is on, also check the existing guilds in guild_data (if the bot left a guild)
             for guild_id in guild_data:
                 if not dev_active_single_guild or (dev_active_single_guild and guild_id == dev_mode_guild_id):
-                    add_or_update_new_guild_data(guild_id)
+                    migration_changed = add_or_update_new_guild_data(guild_id, persist=False) or migration_changed
+            if migration_changed:
+                if migration_snapshot is not None:
+                    write_guild_data(migration_snapshot, True)
+                write_guild_data(guild_data)
+        validate_guild_data_schema()
         logger.info("Successfully loaded %d guild(s).", len(guild_data))
 
-def add_or_update_new_guild_data(guild_id):
+class DatabaseSchemaMigrationRequired(RuntimeError):
+    """Raised when guild_data.json needs its one-time schema update."""
+
+def validate_guild_data_schema() -> None:
+    """Fail clearly if the one-time update_guild_data migration was skipped."""
+    required_guild_fields = {"global_ranking_visibility", "users"}
+    required_user_fields = {
+        "last_activity", "retention_baseline", "stats_visibility",
+        "stats_visibility_changed_at", "stats_consent_at",
+        "stats_consent_version", "stats_withdrawn_at",
+    }
+    missing = []
+    for guild_id, data in guild_data.items():
+        missing_guild = required_guild_fields - data.keys()
+        if missing_guild:
+            missing.append(f"guild {guild_id}: {', '.join(sorted(missing_guild))}")
+        if data.get("global_ranking_visibility") not in {"hidden", "anonymous", "named"}:
+            missing.append(f"guild {guild_id}: invalid global_ranking_visibility")
+        for user_id, user_data in data.get("users", {}).items():
+            missing_user = required_user_fields - user_data.keys()
+            if missing_user:
+                missing.append(f"user record in guild {guild_id}: {', '.join(sorted(missing_user))}")
+            if user_data.get("stats_visibility") not in {"hidden", "anonymous", "named"}:
+                missing.append(f"user record in guild {guild_id}: invalid stats_visibility")
+    if missing:
+        raise DatabaseSchemaMigrationRequired(
+            "guild_data.json is missing fields required by this bot version. "
+            "Set update_guild_data = True, start the bot once to migrate the database, "
+            "then set it back to False. Missing fields: " + "; ".join(missing[:5])
+        )
+
+def subtract_calendar_months(value: datetime, months: int) -> datetime:
+    month_index = value.year * 12 + value.month - 1 - months
+    year, month_zero_based = divmod(month_index, 12)
+    month = month_zero_based + 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return value.replace(year=year, month=month, day=day)
+
+def format_activity_timestamp(value: datetime | str | None) -> str:
+    if value is None:
+        return "Not available (before tracking began)"
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+def purge_inactive_user_data(now: datetime | None = None) -> int:
+    """Erase per-guild user records after 24 months without recorded counting activity."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = subtract_calendar_months(now.astimezone(timezone.utc), user_data_retention_months)
+    removed = 0
+    for data in guild_data.values():
+        users = data["users"]
+        for user_id, user_data in list(users.items()):
+            last_activity = user_data["last_activity"] or user_data["retention_baseline"]
+            if isinstance(last_activity, str):
+                last_activity = datetime.fromisoformat(last_activity)
+            if last_activity is None:
+                # Unknown legacy dates get the rollout baseline during database loading.
+                continue
+            if last_activity.tzinfo is None:
+                last_activity = last_activity.replace(tzinfo=timezone.utc)
+            if last_activity.astimezone(timezone.utc) <= cutoff:
+                del users[user_id]
+                if data.get("previous_user") == user_id:
+                    data["previous_user"] = None
+                    data["previous_message"] = None
+                removed += 1
+    if removed:
+        write_guild_data(guild_data)
+        # Remove local snapshots too; otherwise erased user records remain in backup copies.
+        for backup_path in glob.glob("guild_data.json.bak*"):
+            try:
+                os.remove(backup_path)
+            except OSError:
+                logger.exception("Could not remove a database backup after user data erasure.")
+        try:
+            os.remove("guild_data.json.err")
+        except FileNotFoundError:
+            pass
+        logger.info("Erased %d inactive user record(s) after the retention period.", removed)
+    return removed
+
+@tasks.loop(time=time(hour=3, minute=0, tzinfo=timezone.utc))
+async def inactive_user_cleanup():
+    """Run the inactivity cleanup daily at 03:00 UTC."""
+    purge_inactive_user_data()
+
+def add_or_update_new_guild_data(guild_id, persist=True):
     """Adds new guilds and/or users to guild_data and updates them if needed."""
-    add_guild_to_guild_data(guild_id, update_guild_data)
+    changed = add_guild_to_guild_data(guild_id, update_guild_data, persist)
     if update_guild_data:
         for user_id in guild_data[guild_id]["users"]:
-            add_user_in_guild_data_json(user_id, guild_id, update_guild_data)
+            changed = add_user_in_guild_data_json(user_id, guild_id, update_guild_data, persist) or changed
+    return changed
 
 def write_guild_data(guild_data, backup=False):
     """Writes the dictionary guild_data to guild_data.json.
@@ -454,10 +578,10 @@ def convert_keys_to_int(data):
 #endregion
 
 #region Adding guilds/users to DB functions
-def update_values(update_dict, values, guild_id, user_id=None):
+def update_values(update_dict, values, guild_id, user_id=None, persist=True):
     """Updates the given dictionary with new values, adds missing values, and deletes old values, for users or guilds."""
     global guild_data
-    copy_guild_data = copy.deepcopy(guild_data)
+    copy_guild_data = copy.deepcopy(guild_data) if persist else None
     added = 0
     changed = 0
     deleted = 0
@@ -477,10 +601,13 @@ def update_values(update_dict, values, guild_id, user_id=None):
             "Updated guild configuration: guild_id=%s user_id=%s added=%d changed=%d deleted=%d.",
             guild_id, user_id, added, changed, deleted,
         )
-        write_guild_data(copy_guild_data, True) # Force a backup because changes were made
-        write_guild_data(guild_data)
+        if persist:
+            write_guild_data(copy_guild_data, True) # Force a backup because changes were made
+            write_guild_data(guild_data)
+        return True
+    return False
 
-def add_guild_to_guild_data(guild_id, update=False):
+def add_guild_to_guild_data(guild_id, update=False, persist=True):
     """Adds new guild to guild_data dictionary, or adds/changes/deletes values corresponding to new values."""
     global guild_data
     values = {"current_count": 0,
@@ -490,7 +617,7 @@ def add_guild_to_guild_data(guild_id, update=False):
               "counting_channel": None,
               "users": {},
               "previous_counts": [],
-              "show_on_global_ranking": False,
+              "global_ranking_visibility": "hidden",
               "s_correct_reaction": ["🙂"],
               "s_incorrect_reaction": ["💀"],
               "s_pass_doublecount": False,
@@ -502,23 +629,36 @@ def add_guild_to_guild_data(guild_id, update=False):
     if guild_id not in guild_data: 
         guild_data[guild_id] = values
         logger.info("Added guild configuration: guild_id=%s.", guild_id)
-        write_guild_data(guild_data)
+        if persist:
+            write_guild_data(guild_data)
+        return True
     elif update:
-        update_values(guild_data[guild_id], values, guild_id)
+        return update_values(guild_data[guild_id], values, guild_id, persist=persist)
+    return False
 
-def add_user_in_guild_data_json(user_id, guild_id, update=False):
+def add_user_in_guild_data_json(user_id, guild_id, update=False, persist=True):
     """Adds new user to 'users' dictionary in guild_data, or adds/changes/deletes values corresponding to new values."""
     global guild_data
     values = {"time_banned": None,
               "ban_time": 0,
               "correct_counts": 0,
-              "incorrect_counts": 0}
+              "incorrect_counts": 0,
+              "last_activity": None,
+              "retention_baseline": datetime.now(timezone.utc),
+              "stats_visibility": "hidden",
+              "stats_visibility_changed_at": None,
+              "stats_consent_at": None,
+              "stats_consent_version": None,
+              "stats_withdrawn_at": None}
     if user_id not in guild_data[guild_id]["users"]:
         guild_data[guild_id]["users"][user_id] = values 
         (f"New user {user_id} successfully added to guild {guild_id}.")
-        write_guild_data(guild_data)
+        if persist:
+            write_guild_data(guild_data)
+        return True
     elif update:
-        update_values(guild_data[guild_id]["users"][user_id], values, guild_id, user_id)
+        return update_values(guild_data[guild_id]["users"][user_id], values, guild_id, user_id, persist)
+    return False
 #endregion
 
 #region Banning helper functions
@@ -955,9 +1095,13 @@ class SetCog(commands.GroupCog, name="set", description="Admins only: sets and c
         except Exception as e:
             await command_exception(interaction, e)
 
-    @app_commands.command(name="global", description="Admins only: choose whether this server's name appears on the global ranking.")
-    @app_commands.describe(enabled="Allow this server's name to appear on /stats global. Defaults to off.")
-    async def set_global_ranking(self, interaction: discord.Interaction, enabled: bool) -> None:
+    @app_commands.command(name="global", description="Admins only: choose this server's visibility on the global ranking.")
+    @app_commands.choices(visibility=[
+        app_commands.Choice(name="Hidden — exclude this server", value="hidden"),
+        app_commands.Choice(name="Private server — show stats without the name", value="anonymous"),
+        app_commands.Choice(name="Show server name and stats", value="named"),
+    ])
+    async def set_global_ranking(self, interaction: discord.Interaction, visibility: app_commands.Choice[str]) -> None:
         try:
             if not await check_bot_ready(interaction):
                 return
@@ -967,11 +1111,15 @@ class SetCog(commands.GroupCog, name="set", description="Admins only: sets and c
                 embed.add_field(name="", value="Sorry, you don't have the rights to change this setting.")
             else:
                 guild_id = interaction.guild.id
-                guild_data[guild_id]["show_on_global_ranking"] = enabled
+                guild_data[guild_id]["global_ranking_visibility"] = visibility.value
                 write_guild_data(guild_data)
-                status = "included by name" if enabled else "shown anonymously"
                 embed = chadcounting_embed("Global ranking setting updated")
-                embed.add_field(name="", value=f"This server will now be {status} on `/stats global`.")
+                status = {
+                    "hidden": "excluded from `/stats global`",
+                    "anonymous": "shown as **Private server** on `/stats global`",
+                    "named": "shown with its name on `/stats global`",
+                }[visibility.value]
+                embed.add_field(name="", value=f"This server will now be {status}.")
             await interaction.response.send_message(embed=embed, ephemeral=True)
         except Exception as e:
             await command_exception(interaction, e)
@@ -1298,11 +1446,18 @@ async def banrate(interaction: discord.Interaction):
     except Exception as e:
         await command_exception(interaction, e)
 
+def get_guild_ranking_visibility(guild_id: int) -> str:
+    values = guild_data.get(guild_id, {})
+    visibility = values["global_ranking_visibility"]
+    return visibility if visibility in {"hidden", "anonymous", "named"} else "hidden"
+
 def get_guild_display_name(guild_id: int, viewer_guild_id: int | None = None) -> str:
-    opted_in = guild_data.get(guild_id, {}).get("show_on_global_ranking", False)
+    visibility = get_guild_ranking_visibility(guild_id)
+    if visibility == "hidden":
+        return ""
     if guild_id == viewer_guild_id:
-        return "This server" if opted_in else "This server (anonymous to other servers)"
-    if not opted_in:
+        return "This server" if visibility == "named" else "This server (Private server)"
+    if visibility == "anonymous":
         return "Private server"
     guild = bot.get_guild(guild_id)
     return guild.name if guild is not None else "Unknown server"
@@ -1311,6 +1466,45 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         super().__init__()
+
+    @app_commands.command(name="privacy", description="Choose whether your stats can be shown publicly in this server.")
+    @app_commands.choices(visibility=[
+        app_commands.Choice(name="Hidden — show only to me", value="hidden"),
+        app_commands.Choice(name="Private user — show stats without my name", value="anonymous"),
+        app_commands.Choice(name="Show my name and stats", value="named"),
+    ])
+    @app_commands.describe(visibility="Public /stats user and /stats server: counts, accuracy, last activity. Hidden withdraws anytime.")
+    async def set_stats_visibility(self, interaction: discord.Interaction, visibility: app_commands.Choice[str]) -> None:
+        try:
+            if not await check_bot_ready(interaction):
+                return
+            if interaction.guild is None:
+                await interaction.response.send_message("Use this privacy setting in a server.", ephemeral=True)
+                return
+            guild_id = interaction.guild.id
+            user_id = interaction.user.id
+            add_user_in_guild_data_json(user_id, guild_id)
+            user_data = guild_data[guild_id]["users"][user_id]
+            now = datetime.now(timezone.utc)
+            user_data["stats_visibility"] = visibility.value
+            user_data["stats_visibility_changed_at"] = now
+            if visibility.value == "hidden":
+                user_data["stats_withdrawn_at"] = now
+                message = "Your stats are now hidden from public `/stats user` and `/stats server` results. You can still view your own stats privately."
+            else:
+                user_data["stats_consent_at"] = now
+                user_data["stats_consent_version"] = public_stats_consent_version
+                user_data["stats_withdrawn_at"] = None
+                display = "as **Private user** without your Discord name" if visibility.value == "anonymous" else "with your Discord name"
+                message = (f"You opted in to show your count totals, accuracy, and last activity {display} in this server's "
+                           "public `/stats user` and `/stats server` results. Other members who can see those channels may see the results. "
+                           "To withdraw, run `/stats privacy` and choose **Hidden**. This choice is optional and does not affect your ability to count.")
+            write_guild_data(guild_data)
+            embed = chadcounting_embed("Stats privacy updated")
+            embed.add_field(name="", value=message)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception as e:
+            await command_exception(interaction, e)
 
     @app_commands.command(name="user", description="Gives counting statistics of a user for this Discord server.")
     @app_commands.describe(user="Optional: the user you want to check the stats of.")
@@ -1329,23 +1523,28 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
                 username = user.name
                 username_mention = user.mention
             if user_id not in guild_data[guild_id]["users"]:
-                full_text = f"I can't give you the stats of {username_mention}, because they haven't participated in ChadCounting yet. Shame."
+                full_text = "No public stats are available for this user. They may not have participated or may have chosen to keep their stats hidden."
                 embed = chadcounting_embed(title="User statistics")
                 embed.add_field(name="", value=full_text)
-                await interaction.response.send_message(embed=embed)
+                await interaction.response.send_message(embed=embed, ephemeral=True)
             else:
+                user_data = guild_data[guild_id]["users"][user_id]
+                visibility = user_data["stats_visibility"]
+                is_self = user_id == interaction.user.id
+                if visibility == "hidden" and not is_self:
+                    embed = chadcounting_embed(title="User statistics are private")
+                    embed.add_field(name="", value="This user has not opted in to public display of their stats.")
+                    await interaction.response.send_message(embed=embed, ephemeral=True)
+                    return
                 # Define statistics
-                correct_counts = guild_data[guild_id]["users"][user_id]["correct_counts"]
-                incorrect_counts = guild_data[guild_id]["users"][user_id]["incorrect_counts"]
+                correct_counts = user_data["correct_counts"]
+                incorrect_counts = user_data["incorrect_counts"]
+                last_activity = user_data["last_activity"]
                 total_counts = correct_counts + incorrect_counts
                 if total_counts > 0:
                     percent_correct = round((correct_counts / (total_counts)) * 100, 2)
                 else:
                     percent_correct = "N/A"
-                active_in_guilds = 0
-                for values in guild_data.values():
-                    if user_id in values["users"]:
-                        active_in_guilds += 1
                 thresholds = {99.5: "What an absolute gigachad.",
                               99: "Chad performance.",
                               95: "Not bad, not good.",
@@ -1361,11 +1560,12 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
                             f"**Incorrect counts:** {incorrect_counts}\n" + 
                             f"**Total counts:** {total_counts}\n" +
                             f"**Percent correct:** {percent_correct}%\n" +
-                            f"**Active in Discord servers:** {active_in_guilds}")
-                embed = chadcounting_embed(f"Here you go, the user statistics of {username}")
+                            f"**Last counting activity:** {format_activity_timestamp(last_activity)}")
+                display_name = "Private user" if visibility == "anonymous" else username
+                embed = chadcounting_embed(f"Here you go, the user statistics of {display_name}")
                 embed.add_field(name="", value=full_text)
                 embed.set_footer(text=chad_level)
-                await interaction.response.send_message(embed=embed)
+                await interaction.response.send_message(embed=embed, ephemeral=(visibility == "hidden"))
         except Exception as e:
             await command_exception(interaction, e)
 
@@ -1377,23 +1577,31 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
             assert interaction.guild is not None
             guild_id = interaction.guild.id
             users = guild_data[guild_id]["users"]
-            user_list = [(user_id, user_data["correct_counts"], user_data["incorrect_counts"]) for user_id, user_data in users.items()]
+            user_list = [
+                (user_id, user_data["correct_counts"], user_data["incorrect_counts"], user_data["stats_visibility"])
+                for user_id, user_data in users.items()
+                if user_data["stats_visibility"] in {"anonymous", "named"}
+            ]
             sorted_user_list = sorted(user_list, key=lambda x: (x[1] + x[2], x[1]), reverse=True)
             full_text = ""
             for i, user in enumerate(sorted_user_list[:10]):
-                user_id, correct_counts, incorrect_counts = user
-                user_id = await bot.fetch_user(user_id)
+                user_id, correct_counts, incorrect_counts, visibility = user
                 total_counts = correct_counts + incorrect_counts
                 percent_correct = "N/A"
                 if total_counts > 0:
                     percent_correct = round((correct_counts / (total_counts)) * 100, 2)
-                full_text += f"**{i+1}. {user_id}**{total_counts} total counts ({percent_correct}% correct) {correct_counts} correct and {incorrect_counts} incorrect counts\n"
+                if visibility == "named":
+                    discord_user = await bot.fetch_user(user_id)
+                    display_name = escape_markdown(str(discord_user))
+                else:
+                    display_name = "Private user"
+                full_text += f"**{i+1}. {display_name}** {total_counts} total counts ({percent_correct}% correct), {correct_counts} correct and {incorrect_counts} incorrect counts\n"
             if len(full_text) > 0:
                 embed = chadcounting_embed("Here you go, the server statistics")
                 embed.add_field(name="", value=full_text)
             else:
                 embed = chadcounting_embed("Server statistics")
-                embed.add_field(name="", value="Nobody has participated in ChadCounting yet. Shame. Start counting!")
+                embed.add_field(name="", value="No users have opted in to public stats for this server yet.")
             await interaction.response.send_message(embed=embed)
         except Exception as e:
             await command_exception(interaction, e)
@@ -1413,7 +1621,8 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
                     round((sum(user_data["correct_counts"] for user_data in users["users"].values()) / total_counts) * 100, 2) if total_counts > 0 else 0,
                     guild_data[guild_id]["current_count"]
                 )
-                for guild_id, users in guild_data.items() if guild_id in guild_ids_bot_is_in
+                for guild_id, users in guild_data.items()
+                if guild_id in guild_ids_bot_is_in and get_guild_ranking_visibility(guild_id) != "hidden"
             ]
             # Sort by high score, then percent correct, then total counts
             sorted_server_stats = sorted(server_stats, key=lambda x: (x[1], x[3], x[2]), reverse=True)[:10]
