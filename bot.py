@@ -27,6 +27,7 @@ import discord
 import requests
 import traceback
 import statistics
+import logging
 from typing import Any, cast
 import matplotlib.pyplot as plt
 import matplotlib.image as mpimg
@@ -36,6 +37,12 @@ from discord import app_commands
 from discord.ext import commands
 from discord.ui import View, Button
 #endregion
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("chadcounting")
 
 #region Initialisation
 # For developing only
@@ -78,18 +85,18 @@ async def on_ready():
     await setup_grouped_commands(bot)
     try:
         synced_commands = await bot.tree.sync() # Sync commands globally to Discord
-        print(f"[{datetime.now()}] Synced {len(synced_commands)} global application commands.")
+        logger.info("Synced %d global application commands.", len(synced_commands))
         await asyncio.to_thread(push_commands_to_discordbotlist) # Sync commands to Discordbotlist
         await asyncio.to_thread(push_guilds_count_to_all_bot_websites) # Sync guilds count to bot lists
-    except Exception as e:
-        print(e)
+    except Exception:
+        logger.exception("Startup command sync or bot-list update failed.")
     # Initialise database
     init_guild_data()
     # Check for missed counts on first start-up
     for guild in bot.guilds:
         if not dev_active_single_guild or (dev_active_single_guild and guild.id == dev_mode_guild_id):
             await check_for_missed_counts(guild.id)
-    print(f"[{datetime.now()}] ChadCounting is ready.")
+    logger.info("ChadCounting is ready.")
 
 @bot.event
 async def on_resumed():
@@ -97,7 +104,16 @@ async def on_resumed():
     for guild in bot.guilds:
         if not dev_active_single_guild or (dev_active_single_guild and guild.id == dev_mode_guild_id):
             await check_for_missed_counts(guild.id)
-    print(f"[{datetime.now()}] ChadCounting has resumed.")
+    logger.info("ChadCounting has resumed.")
+
+@bot.event
+async def on_error(event_method, *args, **kwargs):
+    """Log uncaught errors raised while dispatching Discord events."""
+    guild_id = next(
+        (getattr(getattr(arg, "guild", None), "id", None) for arg in args if getattr(arg, "guild", None) is not None),
+        None,
+    )
+    logger.exception("Uncaught exception in Discord event %s (guild_id=%s).", event_method, guild_id)
 
 @bot.event
 async def on_message(message):
@@ -158,6 +174,7 @@ async def on_guild_join(guild):
     if bot.is_ready() is not True:
         return
     add_guild_to_guild_data(guild.id)
+    logger.info("Joined guild_id=%s and initialized its data.", guild.id)
     push_guilds_count_to_all_bot_websites() # Sync guilds count with bot lists
 #endregion                                               
 
@@ -167,6 +184,7 @@ async def check_for_missed_counts(guild_id):
     last_message = guild_data[guild_id]["previous_message"]
     if last_message == None:
         return
+    logger.info("Starting missed-count recovery for guild_id=%s.", guild_id)
     counting_channel = bot.get_channel(guild_data[guild_id]["counting_channel"])
     message_count = 0
     correct_count_amount = 0
@@ -183,7 +201,12 @@ async def check_for_missed_counts(guild_id):
                     incorrect_count = True
                     break # Stop checking messages after an incorrect count was logged
         else:
-            print(f"[{datetime.now()}] {check_for_missed_counts.__name__}: No message history permissions for guild {counting_channel.guild} (ID: {guild_id}) and channel {counting_channel} (ID: {guild_data[guild_id]['counting_channel']}).")
+            logger.warning("Cannot recover missed counts for guild_id=%s channel_id=%s: missing read message history permission.", guild_id, guild_data[guild_id]["counting_channel"])
+    logger.info(
+        "Missed-count recovery for guild_id=%s checked %d messages and recovered %d counts%s.",
+        guild_id, message_count, correct_count_amount,
+        "; stopped at an incorrect count" if incorrect_count else "; reached the 100-message limit" if message_count >= 100 else "",
+    )
     if correct_count_amount > 0 or incorrect_count == True:
         embed = chadcounting_embed("ChadCounting is back on track!")
         current_count = guild_data[guild_id]["current_count"]
@@ -323,7 +346,7 @@ async def add_reactions(message, reaction_emoji, current_count=None):
         if current_count is not None and str(current_count + 1).find("69") != -1: # React with a funny emoji if ( ͡° ͜ʖ ͡°) is in the number
             await message.add_reaction("💦")
     else:
-        print(f"[{datetime.now()}] {add_reactions.__name__}: No add reactions permissions for guild {message.guild.name} (ID: {message.guild.id}).")
+        logger.warning("Cannot add reactions in guild_id=%s channel_id=%s: missing add reactions permission.", message.guild.id, message.channel.id)
 #endregion
 
 #region JSON DB helper functions
@@ -351,10 +374,10 @@ def init_guild_data():
                         for value in v["users"].values():
                             if value["time_banned"] != None:
                                 value["time_banned"] = datetime.fromisoformat(value["time_banned"])
-        print(f"[{datetime.now()}] guild_data.json successfully loaded.")
+        logger.info("guild_data.json loaded successfully.")
     except FileNotFoundError:
         write_guild_data(guild_data)
-        print(f"[{datetime.now()}] guild_data.json didn't exist and was created.")
+        logger.info("guild_data.json did not exist and was created.")
     except json.decoder.JSONDecodeError:
         raise Exception("There was an error decoding guild_data.json.")
     finally:
@@ -365,7 +388,7 @@ def init_guild_data():
             for guild_id in guild_data:
                 if not dev_active_single_guild or (dev_active_single_guild and guild_id == dev_mode_guild_id):
                     add_or_update_new_guild_data(guild_id)
-        print(f"[{datetime.now()}] Successfully loaded {len(guild_data)} guild(s).")
+        logger.info("Successfully loaded %d guild(s).", len(guild_data))
 
 def add_or_update_new_guild_data(guild_id):
     """Adds new guilds and/or users to guild_data and updates them if needed."""
@@ -386,8 +409,8 @@ def write_guild_data(guild_data, backup=False):
                 return # Stop backing up if file already exists
         except FileNotFoundError:
             pass # Continue if file doesn't exist
-        except Exception as e:
-            print(e)
+        except Exception:
+            logger.exception("Could not check whether database backup %s already exists.", file)
     if is_jsonable(guild_data):
         directory = os.path.dirname(os.path.abspath(file))
         temporary_path = None
@@ -398,6 +421,9 @@ def write_guild_data(guild_data, backup=False):
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temporary_path, file)
+        except Exception:
+            logger.exception("Failed to write guild database file %s.", file)
+            raise
         finally:
             if temporary_path is not None and os.path.exists(temporary_path):
                 os.unlink(temporary_path)
@@ -406,8 +432,8 @@ def write_guild_data(guild_data, backup=False):
         try:
             with open(file, "w") as f:
                 json.dump(guild_data, f, cls=DateTimeEncoder)
-        except Exception as e:
-            print(f"[{datetime.now()}] Guild_data was not (completely) serializable. Tried to write to {file} instead.\nError:{e}")
+        except Exception:
+            logger.exception("Guild data was not fully serializable; failed writing diagnostic file %s.", file)
 
 def is_jsonable(x):
     """Checks if data X is json serializable."""
@@ -447,12 +473,10 @@ def update_values(update_dict, values, guild_id, user_id=None):
             del update_dict[k]
             deleted += 1
     if added > 0 or changed > 0 or deleted > 0:
-        full_text = f"Successfully added {added}, changed {changed}, and deleted {deleted} values "
-        if user_id == None:
-            full_text += f"for guild {guild_id}."
-        else:
-            full_text += f"for user {user_id} in guild {guild_id}."
-        print(f"[{datetime.now()}] {full_text}")
+        logger.info(
+            "Updated guild configuration: guild_id=%s user_id=%s added=%d changed=%d deleted=%d.",
+            guild_id, user_id, added, changed, deleted,
+        )
         write_guild_data(copy_guild_data, True) # Force a backup because changes were made
         write_guild_data(guild_data)
 
@@ -477,7 +501,7 @@ def add_guild_to_guild_data(guild_id, update=False):
               "s_troll_amplifier": 7}
     if guild_id not in guild_data: 
         guild_data[guild_id] = values
-        print(f"[{datetime.now()}] New guild {guild_id} successfully added to dictionary.")
+        logger.info("Added guild configuration: guild_id=%s.", guild_id)
         write_guild_data(guild_data)
     elif update:
         update_values(guild_data[guild_id], values, guild_id)
@@ -660,7 +684,7 @@ def chadcounting_embed(title, description=None):
 def check_dev_disable_apis(executing_method_name):
     """Prints to the console if 'dev_disable_apis' is enabled."""
     if dev_disable_apis:
-        print(f"[{datetime.now()}] {executing_method_name}: dev_disable_apis is enabled, method will exit.")
+        logger.info("%s skipped because dev_disable_apis is enabled.", executing_method_name)
     return dev_disable_apis
 #endregion
 
@@ -686,7 +710,12 @@ async def handle_reaction_setting(interaction, reactions, embed):
 
 async def command_exception(interaction, exception):
     """Sends the traceback of a command exception to the user. Traceback if it fits as a Discord message, exception if not."""
-    traceback.print_exc()
+    command_name = getattr(getattr(interaction, "command", None), "qualified_name", "unknown")
+    guild_id = getattr(interaction.guild, "id", None)
+    logger.error(
+        "Slash command failed: command=%s guild_id=%s.", command_name, guild_id,
+        exc_info=(type(exception), exception, exception.__traceback__),
+    )
     error = f"An error occured executing the command. Please send this to a developer of ChadCounting:\n```"
     trace = f"{traceback.format_exc()}```"
     if len(error) + len(trace) > 2000:
@@ -712,7 +741,7 @@ async def check_correct_channel(interaction):
     channel_error = f"You can only execute ChadCounting commands in the counting channel, "
     if counting_channel == None:
         channel_error += (f"however, it has not been set yet. " +
-                          f"If you are an admin of this server, use the command `/set channel` in the channel you want to count in." +
+                          f"If you are an admin of this server, use the command `/set channel` in the channel you want to count in. " +
                           f"Do not forget to read the Terms of Service and the Privacy Policy before using the bot! Use `/help` for more information.")
         embed.add_field(name="", value=channel_error)
         await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -890,7 +919,7 @@ async def announce(interaction: discord.Interaction, message: app_commands.Range
             await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
             sent += 1
         except Exception as error:
-            print(f"[{datetime.now()}] {announce.__name__}: Failed to send announcement to guild {guild.id}: {error}")
+            logger.exception("Announcement delivery failed: guild_id=%s.", guild.id)
             failed += 1
     result = chadcounting_embed("Announcement complete")
     result.add_field(name="Delivery", value=f"Sent to **{sent}** servers.\nCould not send to **{failed}** servers.", inline=False)
@@ -915,8 +944,9 @@ class SetCog(commands.GroupCog, name="set", description="Admins only: sets and c
                 if guild_data[guild_id]["previous_message"] == None: # Set last message to now if no message has ever been recorded
                     guild_data[guild_id]["previous_message"] = datetime.now()
                 write_guild_data(guild_data)
+                logger.info("Counting channel set for guild_id=%s channel_id=%s.", guild_id, interaction.channel_id)
                 embed = chadcounting_embed("ChadCounting channel set")
-                embed.add_field(name="", value=f"The counting channel is now **'{interaction.channel}'**." +
+                embed.add_field(name="", value=f"The counting channel is now **'{interaction.channel}'**. " +
                                                f"Do not forget to read the Terms of Service and the Privacy Policy before using the bot! Use `/help` for more information.")
             else:
                 embed = chadcounting_embed("ChadCounting channel not set")
@@ -1423,8 +1453,7 @@ def push_commands_to_discordbotlist():
     commands_list = []
     for command in get_all_commands(bot):
         commands_list.append({"name": command.qualified_name, "description": command.description})
-    response = requests.post(url, headers=headers, json=commands_list, timeout=15)
-    print(f"[{datetime.now()}] {push_commands_to_discordbotlist.__name__}: API response {response.status_code}.")
+    _post_bot_list_update("discordbotlist command sync", url, headers=headers, json=commands_list)
 
 def push_guilds_count_to_all_bot_websites():
     """Pushes the current guild count to all bot websites configured."""
@@ -1433,16 +1462,27 @@ def push_guilds_count_to_all_bot_websites():
     topgg_headers = generic_api_authorization_header(TOPGG_TOKEN)
     discords_headers = generic_api_authorization_header(DISCORDS_TOKEN)
     discordbotsgg_headers = generic_api_authorization_header(DISCORDBOTSGG_TOKEN)
-    push_guilds_count_to_bot_website(f"{api_discordbotslist}/stats", "guilds", discordbotlist_headers)
-    push_guilds_count_to_bot_website(f"{api_topgg}/stats", "server_count", topgg_headers)
-    push_guilds_count_to_bot_website(f"{api_discords}/setservers", "server_count", discords_headers)
-    push_guilds_count_to_bot_website(f"{api_discordbotsgg}/stats", "guildCount", discordbotsgg_headers)
+    push_guilds_count_to_bot_website("discordbotlist", f"{api_discordbotslist}/stats", "guilds", discordbotlist_headers)
+    push_guilds_count_to_bot_website("top.gg", f"{api_topgg}/stats", "server_count", topgg_headers)
+    push_guilds_count_to_bot_website("discords.com", f"{api_discords}/setservers", "server_count", discords_headers)
+    push_guilds_count_to_bot_website("discord.bots.gg", f"{api_discordbotsgg}/stats", "guildCount", discordbotsgg_headers)
 
-def push_guilds_count_to_bot_website(url, payload_string, headers):
+def push_guilds_count_to_bot_website(service, url, payload_string, headers):
     """Sends the number of guilds via the API."""
     payload = {payload_string: len(bot.guilds)}
-    response = requests.post(url, headers=headers, json=payload, timeout=15)
-    print(f"[{datetime.now()}] {push_guilds_count_to_bot_website.__name__}: {url} API response {response.status_code}.")
+    _post_bot_list_update(f"{service} guild-count update", url, headers=headers, json=payload)
+
+def _post_bot_list_update(operation, url, **request_kwargs):
+    """Send a bot-list update and log its outcome without blocking other services."""
+    try:
+        response = requests.post(url, timeout=15, **request_kwargs)
+    except requests.RequestException:
+        logger.exception("Bot-list update failed: service_operation=%s.", operation)
+        return
+    if response.ok:
+        logger.info("Bot-list update succeeded: service_operation=%s status=%d.", operation, response.status_code)
+    else:
+        logger.warning("Bot-list update returned an error: service_operation=%s status=%d.", operation, response.status_code)
 #endregion
 
 if BOT_TOKEN is not None:
