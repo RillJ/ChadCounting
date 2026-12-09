@@ -14,6 +14,8 @@
 
 #region Python imports
 import os
+import asyncio
+import tempfile
 import io
 import re
 import math
@@ -25,6 +27,7 @@ import discord
 import requests
 import traceback
 import statistics
+from typing import Any, cast
 import matplotlib.pyplot as plt
 import matplotlib.image as mpimg
 from datetime import datetime
@@ -44,7 +47,7 @@ update_guild_data = False # Forces updating of newly added guild_data values aft
 # Initialize variables and load environment tables
 load_dotenv()
 BOT_TOKEN = os.getenv("PROD_TOKEN") # ChadCounting token (either PROD_TOKEN or DEV_TOKEN)
-guild_data = {} # Global variable for database
+guild_data: dict[int, dict[str, Any]] = {} # Global variable for database
 bot_version = "1.0.6-indev" # Current version of the bot
 chadcounting_color = 0xCA93FF # Color of the embeds
 image_gigachad = "https://github.com/RillJ/ChadCounting/blob/main/gigachad.jpeg?raw=true"
@@ -73,8 +76,8 @@ async def on_ready():
     await setup_grouped_commands(bot)
     try:
         await bot.tree.sync() # Sync commands to Discord
-        push_commands_to_discordbotlist() # Sync commands to Discordbotlist
-        push_guilds_count_to_all_bot_websites() # Sync guilds count to bot lists
+        await asyncio.to_thread(push_commands_to_discordbotlist) # Sync commands to Discordbotlist
+        await asyncio.to_thread(push_guilds_count_to_all_bot_websites) # Sync guilds count to bot lists
     except Exception as e:
         print(e)
     # Initialise database
@@ -106,10 +109,12 @@ async def on_message_delete(message):
     if bot.is_ready() is not True:
         return
     # Ignores messages sent by bots, and if dev_mode is on, exit if message is not from dev mode guild
-    if message.author.bot or dev_active_single_guild and not guild_id == dev_mode_guild_id:
+    if message.guild is None:
+        return
+    guild_id = message.guild.id
+    if message.author.bot or dev_active_single_guild and guild_id != dev_mode_guild_id:
         return
     global guild_data
-    guild_id = message.guild.id
     user_id = message.author.id
     # If a deleted message is not by someone who counted before, there's no need to continue
     if user_id not in guild_data[guild_id]["users"]:
@@ -120,6 +125,7 @@ async def on_message_delete(message):
     if message.created_at == last_count and current_user_minutes_ban <= 0: # Only ban the user if they are not already banned
         # Ban logic
         banning_enabled = guild_data[guild_id]["s_banning"]
+        ban_time_for_troll = None
         if banning_enabled:
             maximum_ban = guild_data[guild_id]["s_maximum_ban"]
             troll_amplifier = guild_data[guild_id]["s_troll_amplifier"]
@@ -133,14 +139,15 @@ async def on_message_delete(message):
         embed = chadcounting_embed(f"{message.author.name} deleted a count...")
         full_text = (f"It seems that {message.author.mention} deleted their last counting message!" + 
                     " They likely wanted to purposefully mess up the count. Shame.")
-        if success_user_banned == True:
+        if success_user_banned is True and ban_time_for_troll is not None:
             full_text += f" They are now banned for {minutes_to_fancy_string(ban_time_for_troll)} and can't continue counting."
         elif success_user_banned == False:
             full_text += " However, they have not been banned. Very lucky..."
         embed.add_field(name="", value=full_text, inline=False)
         embed.add_field(name="", value=f"The current count is **{current_count}**. Continue counting from there!", inline=False)
         counting_channel = bot.get_channel(guild_data[guild_id]["counting_channel"])
-        await counting_channel.send(embed=embed)
+        if isinstance(counting_channel, (discord.TextChannel, discord.Thread)):
+            await counting_channel.send(embed=embed)
 
 @bot.event
 async def on_guild_join(guild):
@@ -161,7 +168,7 @@ async def check_for_missed_counts(guild_id):
     message_count = 0
     correct_count_amount = 0
     incorrect_count = False
-    if counting_channel != None:
+    if isinstance(counting_channel, (discord.TextChannel, discord.Thread)):
         permissions = counting_channel.permissions_for(counting_channel.guild.me)
         if permissions.read_message_history:
             async for message in counting_channel.history(limit=100, after=last_message):
@@ -197,12 +204,15 @@ async def check_for_missed_counts(guild_id):
             continue_message = f"The current count is **{current_count}**, so continue counting from there!"
         embed.add_field(name="", value=message, inline=False)
         embed.add_field(name="", value=continue_message, inline=False)
-        await counting_channel.send(embed=embed)
+        if isinstance(counting_channel, (discord.TextChannel, discord.Thread)):
+            await counting_channel.send(embed=embed)
 
 async def check_count_message(message):
     """Checks if the user has counted correctly and reacts with an emoji if so. Also checks for incorrect counts."""
     """Returns True if the message was a correct count and False if it was incorrect. Returns nothing if count wasn't checked."""
     global guild_data
+    if message.guild is None:
+        return
     # Ignores messages sent by bots, and if dev_mode is on, exit if message is not from dev mode guild
     if message.author.bot or dev_active_single_guild and not message.guild.id == dev_mode_guild_id:
         return
@@ -255,6 +265,8 @@ async def handle_incorrect_count(message, current_count, highest_count, pass_dou
     """Sends the correct error message to the user for counting incorrectly.
     No value for 'pass_doublecount' entered means that it is not a double count."""
     if pass_doublecount == None or pass_doublecount == False: # Only check incorrect counting if passing double counting allowed
+        if message.guild is None:
+            return
         global guild_data
         guild_id = message.guild.id
         guild_data[guild_id]["previous_counts"].append(current_count) # Save the count
@@ -300,6 +312,8 @@ async def handle_incorrect_count(message, current_count, highest_count, pass_dou
 
 async def add_reactions(message, reaction_emoji, current_count=None):
     """Adds one or more emoji as reactions to a message."""
+    if message.guild is None:
+        return
     if message.channel.permissions_for(message.guild.me).add_reactions: # Only react if you have permission
         for emoji in reaction_emoji:
             await message.add_reaction(emoji)
@@ -325,7 +339,7 @@ def init_guild_data():
             file_content = f.read()
             if file_content:
                 guild_data = json.loads(file_content)
-                guild_data = convert_keys_to_int(guild_data)
+                guild_data = cast(dict[int, dict[str, Any]], convert_keys_to_int(guild_data))
                 # Converts isoformats in guild_data.json to datetime objects
                 for v in guild_data.values():
                     if "previous_message" in v and v["previous_message"] != None:
@@ -372,8 +386,18 @@ def write_guild_data(guild_data, backup=False):
         except Exception as e:
             print(e)
     if is_jsonable(guild_data):
-        with open(file, "w") as f:
-            json.dump(guild_data, f, cls=DateTimeEncoder)
+        directory = os.path.dirname(os.path.abspath(file))
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, delete=False) as f:
+                temporary_path = f.name
+                json.dump(guild_data, f, cls=DateTimeEncoder)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, file)
+        finally:
+            if temporary_path is not None and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
     else:
         file = "guild_data.json.err"
         try:
@@ -415,7 +439,7 @@ def update_values(update_dict, values, guild_id, user_id=None):
         elif v != None and type(update_dict[k]) != type(v): # Check for changed type and add if type changed, ignore None
             update_dict[k] = v
             changed += 1
-    for k in update_dict.keys():
+    for k in list(update_dict):
         if k not in values: # Old values get deleted
             del update_dict[k]
             deleted += 1
@@ -455,7 +479,7 @@ def add_guild_to_guild_data(guild_id, update=False):
         update_values(guild_data[guild_id], values, guild_id)
 
 def add_user_in_guild_data_json(user_id, guild_id, update=False):
-    """Adds new user to 'users' dictionary in guild_data, or adds/changes/deletes values corrosponding to new values."""
+    """Adds new user to 'users' dictionary in guild_data, or adds/changes/deletes values corresponding to new values."""
     global guild_data
     values = {"time_banned": None,
               "ban_time": 0,
@@ -612,7 +636,10 @@ def remove_unavailable_emoji(emoji_list, default_emoji=None):
     """Filter out custom emoji that the bot can't display, replace them with default emoji if there's no emoji left."""
     for emoji in emoji_list:
         if emoji[0] == "<": # Custom Discord emoji start with <
-            emoji_id = int(re.search(r':\d+', emoji).group()[1:])
+            emoji_match = re.search(r':\d+', emoji)
+            if emoji_match is None:
+                continue
+            emoji_id = int(emoji_match.group()[1:])
             loaded_emoji = bot.get_emoji(emoji_id) # Check if the bot can use it
             if loaded_emoji == None:
                 emoji_list.remove(emoji) # Remove from list if not
@@ -671,6 +698,11 @@ async def command_exception(interaction, exception):
 async def check_correct_channel(interaction):
     """Checks if the command has been executed in the correct channel. Sends a response and returns False if not."""
     global guild_data
+    if interaction.guild is None or interaction.channel is None:
+        await interaction.response.send_message(
+            "This command can only be used in a server channel.", ephemeral=True
+        )
+        return False
     counting_channel = guild_data[interaction.guild.id]["counting_channel"]
     embed = chadcounting_embed("Incorrect channel")
     channel_error = f"You can only execute ChadCounting commands in the counting channel, "
@@ -718,7 +750,7 @@ class ViewYesNoButtons(View):
         self.interaction = interaction
         self.button_answer = None # If the user clicked on yes (True) or no (False)
         self.followup_message = None # In case the message that has to be edited is a followup message
-        self.title = ""
+        self.timeout_title = ""
     async def clear_view_of_interaction(self):
         if self.followup_message != None:
             await self.interaction.followup.edit_message(self.followup_message.id, view=None)
@@ -736,7 +768,7 @@ class ViewYesNoButtons(View):
         self.stop()
     async def on_timeout(self):
         await self.clear_view_of_interaction()
-        embed = chadcounting_embed(title=self.title)
+        embed = chadcounting_embed(title=self.timeout_title)
         embed.add_field(name="", value="Timeout: you didn't give an answer. No changes were made.")
         await self.interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -753,7 +785,7 @@ class ViewHelpButtons(View):
             {"label": "Privacy", "url": "https://wafoe.com/blog/2026/03/25/privacy-policy-for-chadcounting/", "emoji": "🛡️"},
         ]
         for button in buttons:
-            self.add_item(Button(**button))
+            self.add_item(Button(label=button["label"], url=button["url"], emoji=button["emoji"]))
 
 #endregion
 
@@ -765,7 +797,7 @@ async def setup_grouped_commands(bot: commands.Bot) -> None:
   await bot.add_cog(StatsCog(bot))
 
 @bot.tree.command(name="help", description="Gives information about ChadCounting.")
-async def help(interaction: discord.Integration):
+async def help(interaction: discord.Interaction):
     try:
         view = ViewHelpButtons()
         embed = chadcounting_embed("Welcome to ChadCounting", "ChadCounting is a Discord bot designed to facilitate collaborative counting. With its focus on accuracy and reliability, ChatCounting is the ideal choice for gigachads looking to push their counting abilities to the limit. You're a chad, aren't you? If so, welcome, and start counting in the counting channel!")
@@ -784,11 +816,13 @@ class SetCog(commands.GroupCog, name="set", description="Admins only: sets and c
         super().__init__()
 
     @app_commands.command(name="channel", description="Admins only: sets the channel for ChadCounting to the current channel.")
-    async def set_channel(self, interaction: discord.Integration) -> None:
+    async def set_channel(self, interaction: discord.Interaction) -> None:
         try:
             if not await check_bot_ready(interaction):
                 return
-            if interaction.user.guild_permissions.administrator:
+            if interaction.guild is None:
+                return
+            if interaction.permissions.administrator:
                 global guild_data
                 guild_id = interaction.guild.id
                 guild_data[guild_id]["counting_channel"] = interaction.channel_id
@@ -812,22 +846,25 @@ class SetCog(commands.GroupCog, name="set", description="Admins only: sets and c
                         ban_range = "The range/width of the exponentional banning curve. Lower values mean a wider curve. Default: 1.1",
                         troll_amplifier = "How much harder than the maximum ban duration a troll should be penalized for. Default: 7",
                         pass_doublecount = "Double counting by same user will be ignored (enabled) or penalized (disabled). Default: False")
-    async def set_banning(self, interaction: discord.Integration, banning: bool=None,
-                                                                  minimum_ban: int=None,
-                                                                  maximum_ban: int=None,
-                                                                  ban_range: float=None,
-                                                                  troll_amplifier: int=None,
-                                                                  pass_doublecount: bool=None) -> None:
+    async def set_banning(self, interaction: discord.Interaction, banning: bool | None=None,
+                                                                  minimum_ban: int | None=None,
+                                                                  maximum_ban: int | None=None,
+                                                                  ban_range: float | None=None,
+                                                                  troll_amplifier: int | None=None,
+                                                                  pass_doublecount: bool | None=None) -> None:
         try:
             if not await check_bot_ready(interaction) or not await check_correct_channel(interaction):
                 return
+            assert interaction.guild is not None
             global guild_data
             guild_id = interaction.guild.id
             embed = chadcounting_embed("Banning settings")
             changes_string = "\nNo changes were made to the banning settings. Try again, chad."
             # Check if any of the parameters have been entered
-            configure = any([banning, minimum_ban, maximum_ban, ban_range, troll_amplifier, pass_doublecount])
-            if configure and not interaction.user.guild_permissions.administrator:
+            configure = any(value is not None for value in (
+                banning, minimum_ban, maximum_ban, ban_range, troll_amplifier, pass_doublecount
+            ))
+            if configure and not interaction.permissions.administrator:
                 embed.add_field(name="", value="Sorry, you don't have the rights to change the banning settings.")
                 await interaction.response.send_message(embed=embed, ephemeral=True)
                 return
@@ -864,7 +901,7 @@ class SetCog(commands.GroupCog, name="set", description="Admins only: sets and c
                     return
                 elif maximum_ban >= 1440:
                     view = ViewYesNoButtons(interaction)
-                    view.title = embed.title
+                    view.timeout_title = embed.title or ""
                     full_text = ("You entered a maximum ban duration of 1440 minutes (1 day) or more. Are you sure you want to do this? " +
                                 "It is not possible to unban users, so users will potentially be banned for a very long time.")
                     embed.add_field(name="", value=full_text)
@@ -894,7 +931,7 @@ class SetCog(commands.GroupCog, name="set", description="Admins only: sets and c
             if troll_amplifier != None:
                 if troll_amplifier >= 10:
                     view = ViewYesNoButtons(interaction)
-                    view.title = embed.title
+                    view.timeout_title = embed.title or ""
                     full_text = ("You entered a troll amplifier of 10x or more. Are you sure you want to do this? " +
                                 "It is not possible to unban users, so users will potentially be banned for a very long time.")
                     embed.clear_fields()
@@ -954,46 +991,46 @@ class SetCog(commands.GroupCog, name="set", description="Admins only: sets and c
     @app_commands.command(name="reactions", description="Admins only: configure the correct/incorrect count reactions. No parameters gives current settings.")
     @app_commands.describe(correct_reactions = "One or more emoji the bot will react with when someome counted correctly. Default: 🙂",
                            incorrect_reactions = "One or more emoji the bot will react with when someone messes up the count. Default: 💀")
-    async def set_reactions(self, interaction: discord.Integration, correct_reactions: str=None, incorrect_reactions: str=None) -> None:
+    async def set_reactions(self, interaction: discord.Interaction, correct_reactions: str | None=None, incorrect_reactions: str | None=None) -> None:
         try:
             if not await check_bot_ready(interaction) or not await check_correct_channel(interaction):
                 return
-            else:
-                global guild_data
-                guild_id = interaction.guild.id
-                embed = chadcounting_embed("Reaction settings")
-                # Check if any of the parameters have been entered
-                configure = any([correct_reactions, incorrect_reactions])
-                if configure and not interaction.user.guild_permissions.administrator:
-                    full_text = "Sorry, you don't have the rights to change the bot's reactions."
-                    embed.add_field(name="", value=full_text)
-                    await interaction.response.send_message(embed=embed, ephemeral=True)
+            assert interaction.guild is not None
+            global guild_data
+            guild_id = interaction.guild.id
+            embed = chadcounting_embed("Reaction settings")
+            # Check if any of the parameters have been entered
+            configure = any([correct_reactions, incorrect_reactions])
+            if configure and not interaction.permissions.administrator:
+                full_text = "Sorry, you don't have the rights to change the bot's reactions."
+                embed.add_field(name="", value=full_text)
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+                return
+            if correct_reactions != None:
+                response = await handle_reaction_setting(interaction, correct_reactions, embed)
+                if response == None: # None or incorrect amount of emoji
                     return
-                if correct_reactions != None:
-                    response = await handle_reaction_setting(interaction, correct_reactions, embed)
-                    if response == None: # None or incorrect amount of emoji
-                        return
-                    guild_data[guild_id]["s_correct_reaction"] = response
-                if incorrect_reactions != None:
-                    response = await handle_reaction_setting(interaction, incorrect_reactions, embed)
-                    if response == None: # None or incorrect amount of emoji
-                        return
-                    guild_data[guild_id]["s_incorrect_reaction"] = response
-                s_correct_reactions = guild_data[guild_id]["s_correct_reaction"]
-                s_incorrect_reactions = guild_data[guild_id]["s_incorrect_reaction"]
-                s_correct_reactions = remove_unavailable_emoji(s_correct_reactions, "🙂")
-                s_incorrect_reactions = remove_unavailable_emoji(s_incorrect_reactions, "💀")
-                setting_string = (f"**Correct count reaction(s):** {''.join(str(i) for i in s_correct_reactions)}\n" +
-                                f"**Incorrect count reaction(s):** {''.join(str(i) for i in s_incorrect_reactions)}\n")
-                if configure:
-                    write_guild_data(guild_data)
-                    embed = chadcounting_embed(f"{interaction.user.name} changed ChadCounting's reactions to the following")
-                    embed.add_field(name="", value=setting_string)
-                    await interaction.response.send_message(embed=embed)
-                else:
-                    embed = chadcounting_embed("Here you go, the current reactions")
-                    embed.add_field(name="", value=setting_string)
-                    await interaction.response.send_message(embed=embed, ephemeral=True)
+                guild_data[guild_id]["s_correct_reaction"] = response
+            if incorrect_reactions != None:
+                response = await handle_reaction_setting(interaction, incorrect_reactions, embed)
+                if response == None: # None or incorrect amount of emoji
+                    return
+                guild_data[guild_id]["s_incorrect_reaction"] = response
+            s_correct_reactions = guild_data[guild_id]["s_correct_reaction"]
+            s_incorrect_reactions = guild_data[guild_id]["s_incorrect_reaction"]
+            s_correct_reactions = remove_unavailable_emoji(s_correct_reactions, "🙂")
+            s_incorrect_reactions = remove_unavailable_emoji(s_incorrect_reactions, "💀")
+            setting_string = (f"**Correct count reaction(s):** {''.join(str(i) for i in s_correct_reactions)}\n" +
+                            f"**Incorrect count reaction(s):** {''.join(str(i) for i in s_incorrect_reactions)}\n")
+            if configure:
+                write_guild_data(guild_data)
+                embed = chadcounting_embed(f"{interaction.user.name} changed ChadCounting's reactions to the following")
+                embed.add_field(name="", value=setting_string)
+                await interaction.response.send_message(embed=embed)
+            else:
+                embed = chadcounting_embed("Here you go, the current reactions")
+                embed.add_field(name="", value=setting_string)
+                await interaction.response.send_message(embed=embed, ephemeral=True)
         except Exception as e:
             await command_exception(interaction, e)
 
@@ -1003,10 +1040,11 @@ class CountCog(commands.GroupCog, name="count", description="Gives various count
         super().__init__()
 
     @app_commands.command(name="current", description="Gives the current count in case you're unsure or want to double check.")
-    async def count_current(self, interaction: discord.Integration) -> None:
+    async def count_current(self, interaction: discord.Interaction) -> None:
         try:
             if not await check_bot_ready(interaction) or not await check_correct_channel(interaction):
                 return
+            assert interaction.guild is not None
             current_count = guild_data[interaction.guild.id]["current_count"]
             embed = chadcounting_embed("Current count")
             embed.add_field(name="", value=f"The current count is **{current_count}**. So what should the next number be? That's up to you chads.")
@@ -1015,10 +1053,11 @@ class CountCog(commands.GroupCog, name="count", description="Gives various count
             await command_exception(interaction, e)
 
     @app_commands.command(name="highest", description="Gives the highest count that has been achieved in this Discord server.")
-    async def count_highest(self, interaction: discord.Integration) -> None:
+    async def count_highest(self, interaction: discord.Interaction) -> None:
         try:
             if not await check_bot_ready(interaction) or not await check_correct_channel(interaction):
                 return
+            assert interaction.guild is not None
             guild_id = interaction.guild.id
             highest_count = guild_data[guild_id]["highest_count"]
             current_count = guild_data[guild_id]["current_count"]
@@ -1055,10 +1094,11 @@ class CountCog(commands.GroupCog, name="count", description="Gives various count
             await command_exception(interaction, e)
 
 @bot.tree.command(name="banrate", description="Gives a list of the different ban levels showing the consequences of messing up the count.")
-async def banrate(interaction: discord.Integration):
+async def banrate(interaction: discord.Interaction):
     try:
         if not await check_bot_ready(interaction) or not await check_correct_channel(interaction):
             return
+        assert interaction.guild is not None
         # Define variables
         guild_id = interaction.guild.id
         current_count = 0 # Start at calculating the count from 0
@@ -1100,7 +1140,7 @@ async def banrate(interaction: discord.Integration):
         ax.spines["top"].set_color("#FFFFFF")
         ax.tick_params(axis="both", colors="#FFFFFF", labelsize="10")
         img = mpimg.imread("logo_chadcounting.png")
-        img_ax = fig.add_axes([0, 0, 0.12, 0.12])
+        img_ax = fig.add_axes((0.0, 0.0, 0.12, 0.12))
         img_ax.imshow(img)
         img_ax.axis("off")
         utc = pytz.UTC
@@ -1121,6 +1161,10 @@ async def banrate(interaction: discord.Integration):
     except Exception as e:
         await command_exception(interaction, e)
 
+def get_guild_display_name(guild_id: int) -> str:
+    guild = bot.get_guild(guild_id)
+    return guild.name if guild is not None else "Unknown server"
+
 class StatsCog(commands.GroupCog, name="stats", description="Gives various counting statistics."):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -1128,10 +1172,11 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
 
     @app_commands.command(name="user", description="Gives counting statistics of a user for this Discord server.")
     @app_commands.describe(user="Optional: the user you want to check the stats of.")
-    async def stats_user(self, interaction: discord.Integration, user: discord.Member=None) -> None:
+    async def stats_user(self, interaction: discord.Interaction, user: discord.Member | None=None) -> None:
         try:
             if not await check_bot_ready(interaction) or not await check_correct_channel(interaction):
                 return
+            assert interaction.guild is not None
             guild_id = interaction.guild.id
             if user == None: # No user entered, so check the caller
                 user_id = interaction.user.id
@@ -1183,10 +1228,11 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
             await command_exception(interaction, e)
 
     @app_commands.command(name="server", description="Gives counting statistics of this Discord server.")
-    async def stats_server(self, interaction: discord.Integration) -> None:
+    async def stats_server(self, interaction: discord.Interaction) -> None:
         try:
             if not await check_bot_ready(interaction) or not await check_correct_channel(interaction):
                 return
+            assert interaction.guild is not None
             guild_id = interaction.guild.id
             users = guild_data[guild_id]["users"]
             user_list = [(user_id, user_data["correct_counts"], user_data["incorrect_counts"]) for user_id, user_data in users.items()]
@@ -1196,6 +1242,7 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
                 user_id, correct_counts, incorrect_counts = user
                 user_id = await bot.fetch_user(user_id)
                 total_counts = correct_counts + incorrect_counts
+                percent_correct = "N/A"
                 if total_counts > 0:
                     percent_correct = round((correct_counts / (total_counts)) * 100, 2)
                 full_text += f"**{i+1}. {user_id}**{total_counts} total counts ({percent_correct}% correct) {correct_counts} correct and {incorrect_counts} incorrect counts\n"
@@ -1214,6 +1261,7 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
         try:
             if not await check_bot_ready(interaction) or not await check_correct_channel(interaction):
                 return
+            assert interaction.guild is not None
             guild_ids_bot_is_in = {guild.id for guild in bot.guilds}
             server_stats = [
                 (
@@ -1228,7 +1276,7 @@ class StatsCog(commands.GroupCog, name="stats", description="Gives various count
             # Sort by high score, then percent correct, then total counts
             sorted_server_stats = sorted(server_stats, key=lambda x: (x[1], x[3], x[2]), reverse=True)[:10]
             full_text = "\n".join(
-                f"**{i+1}. {escape_markdown(discord.utils.get(bot.guilds, id=guild_id).name)}**" +
+                f"**{i+1}. {escape_markdown(get_guild_display_name(guild_id))}**" +
                 f"Highest count: {highest_count}, total: {total_counts} ({percent_correct}% correct), current: {current_count}"
                 for i, (guild_id, highest_count, total_counts, percent_correct, current_count) in enumerate(sorted_server_stats)
             )
@@ -1263,7 +1311,7 @@ def push_commands_to_discordbotlist():
     commands_list = []
     for command in get_all_commands(bot):
         commands_list.append({"name": command.qualified_name, "description": command.description})
-    response = requests.post(url, headers=headers, json=commands_list)
+    response = requests.post(url, headers=headers, json=commands_list, timeout=15)
     print(f"[{datetime.now()}] {push_commands_to_discordbotlist.__name__}: API response {response.status_code}.")
 
 def push_guilds_count_to_all_bot_websites():
@@ -1281,9 +1329,12 @@ def push_guilds_count_to_all_bot_websites():
 def push_guilds_count_to_bot_website(url, payload_string, headers):
     """Sends the number of guilds via the API."""
     payload = {payload_string: len(bot.guilds)}
-    response = requests.post(url, headers=headers, json=payload)
+    response = requests.post(url, headers=headers, json=payload, timeout=15)
     print(f"[{datetime.now()}] {push_guilds_count_to_bot_website.__name__}: {url} API response {response.status_code}.")
 #endregion
 
-bot.run(BOT_TOKEN)
+if BOT_TOKEN is not None:
+    bot.run(BOT_TOKEN)
+else:
+    raise RuntimeError("The PROD_TOKEN environment variable is not set.")
 # Developed by https://github.com/RillJ
