@@ -4,3 +4,4 @@ python-dotenv
 emoji
 matplotlib
 pytz
+pytest

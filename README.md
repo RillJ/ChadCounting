@@ -29,17 +29,22 @@ The following commands could be used:
 - `/set channel`: sets the counting channel the bot will be active in.
 - `/set reactions`: allows you to change the way the bot reacts when you count.
 - `/set banning`: allows you to change banning settings, for instance, the ban duration.
+- `/set global`: admins choose whether the server is hidden from `/stats global`, shown as `Private server`, or shown by name.
 - `/count current`: shows you the current recorded count in case you're unsure.
 - `/count highest`: shows the server's high score and the average score.
-- `/stats user`: gives counting statistics of a user and tells you if you're a chad.
-- `/stats server`: shows the ranks of all users in the server based on their counting performance.
-- `/stats global`: shows the best servers participating in ChadCounting.
+- `/stats privacy`: choose whether your counting stats are hidden, shown as `Private user`, or shown with your Discord name in this server. You can withdraw by choosing `Hidden`.
+- `/stats user`: privately shows your own stats when hidden; public results are shown only at the visibility level the user selected.
+- `/stats server`: shows a leaderboard containing only users who opted in to public display.
+- `/stats global`: shows only servers that admins opted into ranking, either as `Private server` or with the server name.
 - `/banrate`: shows how hard you will be penalized for making a mistake at different counts.
 - `/help`: gives basic information about ChadCounting.
 
 ## Technical information
 ### Dependencies
 To run the Python program, the dependencies listed in `requirements.txt` need to be installed via `pip`.
+
+### Tests
+Run the offline regression suite with `python -m pytest`. Discord network calls are stubbed. These tests do not exercise a live Discord connection or every command interaction.
 
 ### Discord Developer Portal bot settings
 When creating your own fork of ChadCounting, ensure your bot has at least the `Send Message`, `Read Message History` and `Add Reactions` OAuth2 permissions. `Use External Emojis` is an optional permission, but recommended. The scope should be `bot`.
@@ -54,13 +59,13 @@ The second option, `dev_disable_apis`, can be enabled to disable connections to 
 [Link to add ChadCounting Dev to a guild](https://discord.com/api/oauth2/authorize?client_id=1069230219094921318&permissions=329792&scope=bot)
 
 ### Updating the database
-Counting and guild data is saved to a JSON database, eliminating the need for external database software. After changing values in the database, the current guilds need to be updated to corrospond to the new database values. Ensure to enable `update_guild_data` in the 'Initialisation' region of the bot.py file. The script will automatically create a backup of guild_data before updating. After updating and seeing `ChadCounting is ready` in the terminal, you can disable updating again.
+Counting and guild data is saved to a JSON database, eliminating the need for external database software. After a bot update that adds or changes database fields, set `update_guild_data = True` in the 'Initialisation' region of `bot.py` and start the bot once. The migration adds the new defaults to existing guild and user records and creates a backup before updating. After the bot starts successfully, set `update_guild_data = False` again. The bot will stop at startup with instructions if required fields are missing because the migration was skipped.
 
 ### Environment tables
 For added security and to comply by Discord's ToS, create a .env file in the root directory of the ChadCounting bot folder (where bot.py is located). This file serves as the designated location to securely store bot tokens. To add your Discord bot tokens, follow the example below:
 ```
 # .env
-DISCORD_TOKEN=token_here
+PROD_TOKEN=token_here
 DEV_TOKEN=token_here
 DISCORDBOTLIST_TOKEN=token_here
 TOPGG_TOKEN=token_here
@@ -77,6 +82,6 @@ To properly manage versioning, it is recommended to update the `bot_version` var
 When you are working on a new version and commit to the `dev` branch, ensure the version temporarily ends with `-indev` to indicate that the version is in development and might not function yet.
 
 ## Legal & Privacy
-To ensure a safe and transparent experience for all users, ChadCounting operates under the following guidelines:
+To ensure a safe and transparent experience for all users, ChadCounting operates under the following documents:
 - [Terms of Service](https://wafoe.com/blog/2026/03/25/terms-of-service-for-chadcounting/): Rules for using the ChadCounting service.
-- [Privacy Policy](https://wafoe.com/blog/2026/03/25/privacy-policy-for-chadcounting/): Details what data ChadCounting collects and how it is used to provide the service.
+- [Privacy Policy](https://wafoe.com/blog/2026/03/25/privacy-policy-for-chadcounting/): Data collected, purposes, user privacy choices, and rights.
